@@ -24,6 +24,7 @@ pub struct App {
     pub id: String,
     pub title: String,
     pub brand: String,
+    pub category: String,
     #[serde(skip)]
     pub icon: Option<crate::app_artwork::Source>,
     /// The interface icon a shortcut tile shows; empty for real apps.
@@ -38,29 +39,31 @@ impl App {
                 id: id.into(),
                 title: title.into(),
                 brand: "custom".into(),
+                category: "Utilities".into(),
                 icon: None,
                 mark: TILE_ICONS[0].0,
             };
         }
-        let brand = crate::branding::for_app(id)
-            .map(|brand| brand.key)
-            .unwrap_or_else(|| {
-                let identity = format!("{id} {title}").to_lowercase();
-                [
-                    ("kodi", "kodi"),
-                    ("moonlight", "moonlight"),
-                    ("limelight", "moonlight"),
-                    ("game", "gaming"),
-                    ("hbchannel", "homebrew"),
-                ]
-                .into_iter()
-                .find_map(|(needle, brand)| contains_word(&identity, needle).then_some(brand))
-                .unwrap_or("generic")
-            });
+        let identity = format!("{id} {title}").to_lowercase();
+        let generic = [
+            ("kodi", "kodi", "Streaming"),
+            ("moonlight", "moonlight", "Gaming"),
+            ("limelight", "moonlight", "Gaming"),
+            ("game", "gaming", "Gaming"),
+            ("hbchannel", "homebrew", "Utilities"),
+        ]
+        .into_iter()
+        .find_map(|(needle, brand, category)| {
+            contains_word(&identity, needle).then_some((brand, category))
+        })
+        .unwrap_or(("generic", "Utilities"));
+        let (brand, category) =
+            crate::branding::for_app(id).map_or(generic, |brand| (brand.key, brand.category));
         Self {
             id: id.into(),
             title: title.into(),
             brand: brand.into(),
+            category: category.into(),
             icon: None,
             mark: "",
         }
@@ -213,15 +216,17 @@ pub enum AppDrawerStyle {
     #[serde(rename = "tvos")]
     Tvos,
     Minimal,
+    DockOnly,
 }
 
 impl AppDrawerStyle {
-    pub const ALL: [Self; 2] = [Self::Tvos, Self::Minimal];
+    pub const ALL: [Self; 3] = [Self::Tvos, Self::Minimal, Self::DockOnly];
 
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Tvos => "appDrawerTvos",
             Self::Minimal => "appDrawerMinimal",
+            Self::DockOnly => "appDrawerDockOnly",
         }
     }
 }
@@ -500,6 +505,8 @@ pub struct Preferences {
     pub weather_style: WeatherStyle,
     pub app_sorting: AppSorting,
     pub app_drawer_style: AppDrawerStyle,
+    #[serde(default)]
+    pub pin: Option<String>,
     pub show_drawer_app_names: bool,
     /// The drawer grid turns opaque at 70% of its motion, which keeps the animation at 60 fps
     /// on webOS 5 TVs; off, it fades in over the whole motion.
@@ -584,6 +591,7 @@ impl Default for Preferences {
             recent_apps_behavior: RecentAppsBehavior::default(),
             app_sorting: AppSorting::default(),
             app_drawer_style: AppDrawerStyle::default(),
+            pin: None,
             show_drawer_app_names: false,
             smooth_drawer_fade: true,
             keyboard_keycode_text: false,

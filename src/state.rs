@@ -107,6 +107,8 @@ pub enum Target {
     App(String),
     DockApp(String),
     Input(String),
+    Filter(usize),
+    Search,
     Sidebar(usize),
     Setting(usize),
     Widget(usize),
@@ -254,21 +256,9 @@ pub enum TextField {
     GuestWifiPassword,
     GreetingName,
     Market(HomeWidget),
+    Apps,
     Location,
     InputName,
-}
-
-impl TextField {
-    fn target(self) -> Target {
-        match self {
-            TextField::Location => Target::WeatherQuery,
-            TextField::InputName => Target::InputRename,
-            TextField::GreetingName => Target::GreetingName,
-            TextField::GuestWifiSsid => Target::GuestWifiSsid,
-            TextField::GuestWifiPassword => Target::GuestWifiPassword,
-            TextField::Market(kind) => Target::MarketSymbol(kind),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -277,20 +267,6 @@ pub enum Direction {
     Down,
     Left,
     Right,
-}
-
-impl Direction {
-    fn widget_cell(self, index: usize) -> usize {
-        match self {
-            Direction::Left if !index.is_multiple_of(HOME_GRID_COLUMNS) => index - 1,
-            Direction::Right if index % HOME_GRID_COLUMNS + 1 < HOME_GRID_COLUMNS => index + 1,
-            Direction::Up if index >= HOME_GRID_COLUMNS => index - HOME_GRID_COLUMNS,
-            Direction::Down if index + HOME_GRID_COLUMNS < HOME_GRID_CELLS => {
-                index + HOME_GRID_COLUMNS
-            }
-            _ => index,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -335,6 +311,8 @@ pub struct State {
     pub focus: Target,
     pub inventory: Inventory,
     pub preferences: Preferences,
+    pub query: String,
+    pub filter: usize,
     pub section: usize,
     pub subpage: Option<Subpage>,
     pub scroll: f32,
@@ -352,6 +330,7 @@ pub struct State {
     pub launching: bool,
     pub uninstalling: Option<String>,
     pub notice: Option<(String, Instant)>,
+    pub pin_prompt: Option<crate::pin::Prompt>,
     pub error: Option<String>,
     pub available_update: Option<String>,
     pub update_status: crate::update::Status,
@@ -413,6 +392,8 @@ impl State {
             focus: Target::Nav(0),
             inventory: Inventory::default(),
             preferences,
+            query: String::new(),
+            filter: 0,
             section: 0,
             subpage: None,
             scroll: 0.,
@@ -428,6 +409,7 @@ impl State {
             launching: false,
             uninstalling: None,
             notice: None,
+            pin_prompt: None,
             error: None,
             available_update: None,
             update_status: crate::update::Status::Unchecked,
@@ -456,7 +438,7 @@ impl State {
             extra_weather: (0..HOME_GRID_CELLS)
                 .map(|_| weather::Weather::default())
                 .collect(),
-            keyboard_field: TextField::Location,
+            keyboard_field: TextField::Apps,
             hardware_keyboard_connected: false,
             text_editor: crate::text_input::Editor::default(),
             input_name: String::new(),
@@ -750,8 +732,25 @@ impl State {
         pending
     }
 
+    fn dock_only(&self) -> bool {
+        self.preferences.app_drawer_style == crate::model::AppDrawerStyle::DockOnly
+    }
+
+    fn pin_needed(&self) -> bool {
+        self.page != Page::Settings && self.preferences.pin.is_some()
+    }
+
     pub fn open(&mut self, index: usize) {
         self.weather.cancel_search();
+        let index = if index == 1 && self.dock_only() {
+            0
+        } else {
+            index
+        };
+        if !(index == 2 && self.page == Page::Settings) {
+            self.pin_prompt = (index == 2 && self.preferences.pin.is_some())
+                .then(|| crate::pin::Prompt::new(crate::pin::Purpose::Settings));
+        }
         self.page = match index {
             1 => Page::Apps,
             2 => Page::Settings,
@@ -762,6 +761,8 @@ impl State {
         if self.page == Page::Home {
             self.home_scroll = 0.;
         }
+        self.query.clear();
+        self.filter = 0;
         self.overlay = None;
         self.moving = None;
         self.subpage = None;
@@ -804,7 +805,7 @@ impl State {
             // Leave 57.6px below the glass, with room for the 24px app-row peek.
             crate::model::AppDrawerStyle::Tvos => 844.,
             // Leave 48 logical pixels below the glass, including its 24px card padding.
-            crate::model::AppDrawerStyle::Minimal => 853.6,
+            crate::model::AppDrawerStyle::Minimal | crate::model::AppDrawerStyle::DockOnly => 853.6,
         };
         home_y - (home_y - 164.8) * self.drawer_progress()
     }
@@ -1058,6 +1059,7 @@ impl State {
         } else if self.page == Page::Home {
             if y < 0.
                 && position.is_none_or(|(x, y)| self.content_viewport().contains(x, y))
+                && !self.dock_only()
                 && !self.drawer_apps().is_empty()
             {
                 self.open(1);
@@ -1291,6 +1293,8 @@ impl State {
                     | Target::Input(_)
                     | Target::SettingsMenu
                     | Target::LumaSettings
+                    | Target::Filter(_)
+                    | Target::Search
                     | Target::Sidebar(_)
             ) {
                 self.scroll = 0.;
@@ -1352,6 +1356,14 @@ impl State {
         }
         self.focus = target;
         self.dirty = true;
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.inventory
+            .apps
+            .iter()
+            .filter(|app| self.preferences.hidden.contains(&app.id))
+            .count()
     }
 
     pub fn background_count(&self) -> usize {
@@ -1690,12 +1702,6 @@ impl State {
         targets
     }
 
-    fn animate_panel(&mut self) {
-        if !self.preferences.reduced_motion {
-            self.panel_started = Some(Instant::now());
-        }
-    }
-
     fn close_subpage(&mut self) {
         if self.subpage == Some(Subpage::WeatherLocation) {
             self.weather.cancel_search();
@@ -1703,7 +1709,10 @@ impl State {
         self.panel_started = None;
         self.pointer = false;
         self.focus = match self.subpage.take() {
-            Some(Subpage::Market(widget) | Subpage::WidgetPosition(widget)) => {
+            Some(Subpage::Market(kind)) => {
+                Target::WidgetCell(self.preferences.widget_position(kind).cell())
+            }
+            Some(Subpage::WidgetPosition(widget)) => {
                 Target::WidgetCell(self.preferences.widget_position(widget).cell())
             }
             Some(Subpage::Greeting) => {
@@ -1774,6 +1783,10 @@ impl State {
     }
 
     pub fn direction(&mut self, direction: Direction, controls: &[Control]) -> Vec<Effect> {
+        if self.pin_prompt.is_some() {
+            self.pin_direction(direction);
+            return vec![];
+        }
         if self.hardware_editing() {
             use sdl2::keyboard::{Keycode, Mod};
             match direction {
@@ -1820,7 +1833,14 @@ impl State {
                 Direction::Left if index % HOME_GRID_COLUMNS == 0 => {
                     Target::Sidebar(WIDGETS_SECTION)
                 }
-                Direction::Up if index < HOME_GRID_COLUMNS => {
+                Direction::Left => Target::WidgetCell(index - 1),
+                Direction::Right if index % HOME_GRID_COLUMNS + 1 < HOME_GRID_COLUMNS => {
+                    Target::WidgetCell(index + 1)
+                }
+                Direction::Up if index >= HOME_GRID_COLUMNS => {
+                    Target::WidgetCell(index - HOME_GRID_COLUMNS)
+                }
+                Direction::Up => {
                     if index % HOME_GRID_COLUMNS == 0 {
                         Target::Widget(2)
                     } else if index % HOME_GRID_COLUMNS == 1 {
@@ -1829,7 +1849,10 @@ impl State {
                         Target::WidgetAdd
                     }
                 }
-                _ => Target::WidgetCell(direction.widget_cell(index)),
+                Direction::Down if index + HOME_GRID_COLUMNS < HOME_GRID_CELLS => {
+                    Target::WidgetCell(index + HOME_GRID_COLUMNS)
+                }
+                _ => self.focus.clone(),
             };
             self.focus(target, controls);
             return vec![];
@@ -1859,7 +1882,15 @@ impl State {
             && matches!(self.subpage, Some(Subpage::WidgetPosition(_)))
             && let Target::Choice(index) = self.focus
         {
-            let next = direction.widget_cell(index);
+            let next = match direction {
+                Direction::Left if index % HOME_GRID_COLUMNS > 0 => index - 1,
+                Direction::Right if index % HOME_GRID_COLUMNS + 1 < HOME_GRID_COLUMNS => index + 1,
+                Direction::Up if index >= HOME_GRID_COLUMNS => index - HOME_GRID_COLUMNS,
+                Direction::Down if index + HOME_GRID_COLUMNS < HOME_GRID_CELLS => {
+                    index + HOME_GRID_COLUMNS
+                }
+                _ => index,
+            };
             self.focus(Target::Choice(next), controls);
             self.widget_position_cell = next;
             return vec![];
@@ -2007,7 +2038,11 @@ impl State {
                     Direction::Down if self.subpage == Some(Subpage::WebAccess) => {
                         self.focus(Target::WebAccessPair, controls)
                     }
-                    Direction::Down if self.page == Page::Home && self.dock_apps().is_empty() => {
+                    Direction::Down
+                        if !self.dock_only()
+                            && self.page == Page::Home
+                            && self.dock_apps().is_empty() =>
+                    {
                         self.open(1);
                         self.focus = self.first_content();
                     }
@@ -2088,6 +2123,7 @@ impl State {
                             },
                             controls,
                         ),
+                        Direction::Down if self.dock_only() => {}
                         Direction::Down if self.drawer_apps().is_empty() => {}
                         Direction::Down => {
                             self.open(1);
@@ -2413,6 +2449,38 @@ impl State {
                 }
                 return vec![];
             }
+            if self.focus == Target::Search {
+                match direction {
+                    Direction::Left => {
+                        self.focus(Target::Filter(4), controls);
+                        return vec![];
+                    }
+                    Direction::Up => {
+                        let target = self
+                            .dock_apps()
+                            .last()
+                            .map_or(Target::SettingsMenu, |app| Target::DockApp(app.id.clone()));
+                        self.focus(target, controls);
+                        return vec![];
+                    }
+                    _ => {}
+                }
+            }
+            if let Target::Filter(index) = self.focus {
+                let target = match direction {
+                    Direction::Left if index > 1 => Target::Filter(index - 1),
+                    Direction::Left => Target::InputsMenu,
+                    Direction::Right if index < 4 => Target::Filter(index + 1),
+                    Direction::Right => Target::Search,
+                    Direction::Down => self.first_content(),
+                    Direction::Up => self
+                        .dock_apps()
+                        .first()
+                        .map_or(Target::InputsMenu, |app| Target::DockApp(app.id.clone())),
+                };
+                self.focus(target, controls);
+                return vec![];
+            }
             if self.page == Page::Apps
                 && let Target::App(id) = &self.focus
             {
@@ -2632,6 +2700,18 @@ impl State {
     }
 
     pub fn options(&mut self) {
+        if self.pin_prompt.is_some() {
+            return;
+        }
+        if self.pin_needed() && self.overlay.is_none() && self.moving.is_none() {
+            self.pin_prompt = Some(crate::pin::Prompt::new(crate::pin::Purpose::Options));
+            self.dirty = true;
+            return;
+        }
+        self.options_unlocked();
+    }
+
+    pub fn options_unlocked(&mut self) {
         if self.overlay.is_some() || self.moving.is_some() {
             return;
         }
@@ -2642,7 +2722,9 @@ impl State {
                     restore: self.focus.clone(),
                 });
                 self.focus = Target::UseBackground;
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
                 self.dirty = true;
             }
         } else if let Target::Tile(id) = &self.focus {
@@ -2662,7 +2744,9 @@ impl State {
                 restore: self.focus.clone(),
             });
             self.focus = Target::OpenApp;
-            self.animate_panel();
+            if !self.preferences.reduced_motion {
+                self.panel_started = Some(Instant::now());
+            }
             self.dirty = true;
         }
     }
@@ -2818,6 +2902,9 @@ impl State {
         self.preferences.favorites = Some(favorites);
         self.preferences.hidden.retain(|item| item != &id);
         self.inventory.apps.retain(|app| app.id != id);
+        if self.filter == 5 && self.hidden_count() == 0 {
+            self.filter = 0;
+        }
         if matches!(&self.overlay, Some(Overlay::Delete { id: current, .. } | Overlay::Options { id: current, .. }) if current == &id)
         {
             self.overlay = None;
@@ -2837,6 +2924,18 @@ impl State {
     }
 
     pub fn hold(&mut self) {
+        if self.pin_prompt.is_some() {
+            return;
+        }
+        if self.pin_needed() && !self.recents_open() {
+            self.pin_prompt = Some(crate::pin::Prompt::new(crate::pin::Purpose::Hold));
+            self.dirty = true;
+            return;
+        }
+        self.hold_unlocked();
+    }
+
+    pub fn hold_unlocked(&mut self) {
         if self.page == Page::Home && self.overlay.is_none() {
             if let Target::App(id) = &self.focus
                 && self
@@ -2849,11 +2948,15 @@ impl State {
                 self.dirty = true;
             }
         } else {
-            self.options();
+            self.options_unlocked();
         }
     }
 
     pub fn text(&mut self, text: &str) {
+        if self.pin_prompt.is_some() {
+            self.pin_type(text);
+            return;
+        }
         if !text.chars().any(|ch| !ch.is_control()) {
             return;
         }
@@ -2862,7 +2965,7 @@ impl State {
         }
         if self.hardware_editing() {
             let mut draft = self.editing_text().to_owned();
-            let limit = if self.keyboard_field == TextField::Location {
+            let limit = if matches!(self.keyboard_field, TextField::Location | TextField::Apps) {
                 120
             } else {
                 INPUT_NAME_LIMIT
@@ -2880,7 +2983,17 @@ impl State {
                         .take(120usize.saturating_sub(query.chars().count())),
                 );
                 self.weather.edit(query);
-            } else {
+                self.dirty = true;
+                return;
+            }
+            if matches!(
+                self.keyboard_field,
+                TextField::InputName
+                    | TextField::GreetingName
+                    | TextField::Market(_)
+                    | TextField::GuestWifiSsid
+                    | TextField::GuestWifiPassword
+            ) {
                 let length = self.input_name.chars().count();
                 self.input_name.extend(
                     text.chars().filter(|c| !c.is_control()).take(
@@ -2892,7 +3005,15 @@ impl State {
                         .saturating_sub(length),
                     ),
                 );
+                self.dirty = true;
+                return;
             }
+            self.query.extend(
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(120usize.saturating_sub(self.query.chars().count())),
+            );
+            self.scroll = 0.;
             self.dirty = true;
         }
     }
@@ -2910,8 +3031,17 @@ impl State {
                 let mut query = self.weather.query.clone();
                 query.pop();
                 self.weather.edit(query);
-            } else {
+            } else if matches!(
+                self.keyboard_field,
+                TextField::InputName
+                    | TextField::GreetingName
+                    | TextField::Market(_)
+                    | TextField::GuestWifiSsid
+                    | TextField::GuestWifiPassword
+            ) {
                 self.input_name.pop();
+            } else {
+                self.query.pop();
             }
             self.dirty = true;
         }
@@ -2939,6 +3069,7 @@ impl State {
             Target::GuestWifiSsid => Some(TextField::GuestWifiSsid),
             Target::GuestWifiPassword => Some(TextField::GuestWifiPassword),
             Target::MarketSymbol(kind) => Some(TextField::Market(kind)),
+            Target::Search => Some(TextField::Apps),
             _ => None,
         }
     }
@@ -2985,6 +3116,10 @@ impl State {
     fn set_editing_text(&mut self, text: String) {
         match self.keyboard_field {
             TextField::Location => self.weather.edit(text),
+            TextField::Apps => {
+                self.query = text;
+                self.scroll = 0.;
+            }
             _ => self.input_name = text,
         }
         self.dirty = true;
@@ -3154,6 +3289,9 @@ impl State {
         }
         self.preferences.favorites = Some(next_favorites);
         self.preferences.hidden = next_hidden;
+        if self.filter == 5 && self.hidden_count() == 0 {
+            self.filter = 0;
+        }
         self.reconcile_focus();
         self.dirty = true;
         vec![Effect::Save]
@@ -3507,13 +3645,32 @@ impl State {
             end += 1;
         }
         query.replace_range(start..end, "");
-        self.set_editing_text(query);
+        if self.keyboard_field == TextField::Location {
+            self.weather.edit(query);
+        } else if matches!(
+            self.keyboard_field,
+            TextField::InputName
+                | TextField::GreetingName
+                | TextField::Market(_)
+                | TextField::GuestWifiSsid
+                | TextField::GuestWifiPassword
+        ) {
+            self.input_name = query;
+        } else {
+            self.query = query;
+            self.scroll = 0.;
+        }
+        self.dirty = true;
     }
 
     pub fn editing_text(&self) -> &str {
         match self.keyboard_field {
             TextField::Location => &self.weather.query,
-            _ => &self.input_name,
+            TextField::InputName => &self.input_name,
+            TextField::GreetingName => &self.input_name,
+            TextField::GuestWifiSsid | TextField::GuestWifiPassword => &self.input_name,
+            TextField::Market(_) => &self.input_name,
+            TextField::Apps => &self.query,
         }
     }
     pub fn open_keyboard(&mut self, field: TextField) {
@@ -3521,12 +3678,27 @@ impl State {
         // Pointer activation explicitly requests the on-screen keyboard, even
         // with a hardware keyboard connected. Keyboard navigation stays inline.
         if self.hardware_keyboard_connected && !self.pointer {
-            self.focus = field.target();
+            self.focus = match field {
+                TextField::Location => Target::WeatherQuery,
+                TextField::InputName => Target::InputRename,
+                TextField::GreetingName => Target::GreetingName,
+                TextField::GuestWifiSsid => Target::GuestWifiSsid,
+                TextField::GuestWifiPassword => Target::GuestWifiPassword,
+                TextField::Market(kind) => Target::MarketSymbol(kind),
+                TextField::Apps => Target::Search,
+            };
             self.overlay = None;
             self.use_hardware_keyboard();
             return;
         }
-        if field != TextField::Location {
+        if matches!(
+            field,
+            TextField::InputName
+                | TextField::GreetingName
+                | TextField::Market(_)
+                | TextField::GuestWifiSsid
+                | TextField::GuestWifiPassword
+        ) {
             // The TV keyboard starts empty, so a new name replaces the old one.
             self.input_name.clear();
         }
@@ -3536,14 +3708,24 @@ impl State {
             target_arch = "arm"
         )) {
             self.overlay = Some(Overlay::SystemKeyboard);
-            self.focus = field.target();
+            self.focus = match field {
+                TextField::Location => Target::WeatherQuery,
+                TextField::InputName => Target::InputRename,
+                TextField::GreetingName => Target::GreetingName,
+                TextField::GuestWifiSsid => Target::GuestWifiSsid,
+                TextField::GuestWifiPassword => Target::GuestWifiPassword,
+                TextField::Market(kind) => Target::MarketSymbol(kind),
+                TextField::Apps => Target::Search,
+            };
             self.panel_started = None;
             self.dirty = true;
             return;
         }
         self.overlay = Some(Overlay::Keyboard);
         self.focus = Target::Key(0);
-        self.animate_panel();
+        if !self.preferences.reduced_motion {
+            self.panel_started = Some(Instant::now());
+        }
         self.dirty = true;
     }
     fn open_location(&mut self) {
@@ -3551,17 +3733,44 @@ impl State {
         self.subpage = Some(Subpage::WeatherLocation);
         self.focus = Target::WeatherQuery;
         self.scroll = 0.;
-        self.animate_panel();
+        if !self.preferences.reduced_motion {
+            self.panel_started = Some(Instant::now());
+        }
         self.dirty = true;
     }
     fn keyboard_return(&self) -> Target {
         match self.keyboard_field {
             TextField::Location => Target::WeatherSearch,
-            field => field.target(),
+            TextField::InputName => Target::InputRename,
+            TextField::GreetingName => Target::GreetingName,
+            TextField::GuestWifiSsid => Target::GuestWifiSsid,
+            TextField::GuestWifiPassword => Target::GuestWifiPassword,
+            TextField::Market(kind) => Target::MarketSymbol(kind),
+            TextField::Apps => Target::Search,
         }
     }
 
     pub fn activate(&mut self) -> Vec<Effect> {
+        if self.pin_prompt.is_some() {
+            return if self.pin_confirm() {
+                vec![Effect::Save]
+            } else {
+                vec![]
+            };
+        }
+        // Fila "Bloqueo con PIN" de Ajustes > General: crear o quitar.
+        if self.page == Page::Settings
+            && self.section == 0
+            && self.subpage.is_none()
+            && self.focus == Target::Setting(90)
+        {
+            self.dirty = true;
+            if self.preferences.pin.take().is_some() {
+                return vec![Effect::Save];
+            }
+            self.pin_prompt = Some(crate::pin::Prompt::new(crate::pin::Purpose::Create));
+            return vec![];
+        }
         if self.recents_open() {
             use crate::recents::Command;
             return match self.focus.clone() {
@@ -3702,6 +3911,13 @@ impl State {
                     return vec![Effect::Launch(id)];
                 }
             }
+            Target::Filter(index) => {
+                self.filter = if self.filter == index { 0 } else { index };
+                self.scroll = 0.;
+            }
+            Target::Search => {
+                self.open_keyboard(TextField::Apps);
+            }
             Target::MarketSymbol(kind) => self.open_keyboard(TextField::Market(kind)),
             Target::MarketCurrency => {
                 let kind = if let Some(Subpage::Market(kind)) = self.subpage {
@@ -3733,7 +3949,9 @@ impl State {
                 self.focus = Target::Choice(usize::from(
                     self.preferences.weather_settings(self.active_weather).unit == Unit::Fahrenheit,
                 ));
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
             }
             Target::WeatherSize => {
                 if let Some(Overlay::WidgetOptions { cell }) = self.overlay
@@ -3762,7 +3980,9 @@ impl State {
                         .index(),
                 );
                 self.scroll = 0.;
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
             }
             Target::WeatherShowLocation => {
                 self.preferences
@@ -3805,7 +4025,9 @@ impl State {
                 self.subpage = Some(Subpage::DateFormat);
                 self.focus = Target::Choice(self.preferences.date_format.index());
                 self.scroll = 0.;
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
             }
             Target::ClockFormat | Target::ClockTimeFormat => {
                 let format = self.focus == Target::ClockFormat;
@@ -3823,7 +4045,9 @@ impl State {
                     usize::from(self.preferences.show_seconds)
                 });
                 self.scroll = 0.;
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
             }
             Target::InputIcon => {
                 if let Some(Subpage::Input(id)) = self.subpage.clone() {
@@ -3839,7 +4063,9 @@ impl State {
                     self.subpage = Some(Subpage::InputIcons(id));
                     self.focus = Target::Choice(selected);
                     self.scroll = 0.;
-                    self.animate_panel();
+                    if !self.preferences.reduced_motion {
+                        self.panel_started = Some(Instant::now());
+                    }
                 }
             }
             Target::InputRename => self.open_keyboard(TextField::InputName),
@@ -3940,7 +4166,9 @@ impl State {
                 self.subpage = Some(subpage);
                 self.focus = focus;
                 self.scroll = 0.;
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
             }
             Target::MoveWidget(widget) => {
                 self.overlay = None;
@@ -4073,7 +4301,9 @@ impl State {
                         self.subpage = Some(Subpage::WebAccess);
                         self.focus = Target::WebAccessPair;
                         self.scroll = 0.;
-                        self.animate_panel();
+                        if !self.preferences.reduced_motion {
+                            self.panel_started = Some(Instant::now());
+                        }
                         return vec![];
                     }
                     14 => {
@@ -4092,10 +4322,12 @@ impl State {
                     }
                     15 => {
                         self.subpage = Some(Subpage::AppDrawerStyle);
-                        self.focus = Target::Choice(usize::from(
-                            self.preferences.app_drawer_style
-                                == crate::model::AppDrawerStyle::Minimal,
-                        ));
+                        self.focus = Target::Choice(
+                            crate::model::AppDrawerStyle::ALL
+                                .iter()
+                                .position(|style| *style == self.preferences.app_drawer_style)
+                                .unwrap_or(0),
+                        );
                         self.scroll = 0.;
                         self.panel_started = (!self.preferences.reduced_motion).then(Instant::now);
                         return vec![];
@@ -4106,13 +4338,17 @@ impl State {
                             self.preferences.app_sorting == crate::model::AppSorting::Usage,
                         ));
                         self.scroll = 0.;
-                        self.animate_panel();
+                        if !self.preferences.reduced_motion {
+                            self.panel_started = Some(Instant::now());
+                        }
                         return vec![];
                     }
                     1 => {
                         self.subpage = Some(Subpage::Clock);
                         self.scroll = 0.;
-                        self.animate_panel();
+                        if !self.preferences.reduced_motion {
+                            self.panel_started = Some(Instant::now());
+                        }
                         self.focus = Target::ClockFormat;
                         return vec![];
                     }
@@ -4133,7 +4369,9 @@ impl State {
                     4 => {
                         self.subpage = Some(Subpage::Language);
                         self.focus = Target::Choice(self.preferences.language.index());
-                        self.animate_panel();
+                        if !self.preferences.reduced_motion {
+                            self.panel_started = Some(Instant::now());
+                        }
                         return vec![];
                     }
                     5 => return vec![Effect::Quit],
@@ -4165,7 +4403,9 @@ impl State {
                         self.subpage = Some(Subpage::TextRendering);
                         self.focus = Target::Choice(self.preferences.text_rendering.index());
                         self.scroll = 0.;
-                        self.animate_panel();
+                        if !self.preferences.reduced_motion {
+                            self.panel_started = Some(Instant::now());
+                        }
                         return vec![];
                     }
                     _ => return vec![Effect::Reload],
@@ -4233,7 +4473,9 @@ impl State {
                     .copied()
                     .unwrap_or_default();
                 self.subpage = Some(Subpage::Input(id));
-                self.animate_panel();
+                if !self.preferences.reduced_motion {
+                    self.panel_started = Some(Instant::now());
+                }
                 self.focus = Target::Choice(match mode {
                     InputMode::On => 0,
                     InputMode::Off => 1,
@@ -4278,7 +4520,7 @@ impl State {
                     }
                     Some(Subpage::AppDrawerStyle) => {
                         self.preferences.app_drawer_style =
-                            crate::model::AppDrawerStyle::ALL[index.min(1)];
+                            crate::model::AppDrawerStyle::ALL[index.min(2)];
                     }
                     Some(Subpage::AppSorting) => {
                         self.preferences.app_sorting = crate::model::AppSorting::ALL[index.min(1)];
@@ -4452,6 +4694,9 @@ impl State {
                         );
                     }
                 }
+                if self.filter == 5 && self.hidden_count() == 0 {
+                    self.filter = 0;
+                }
                 self.focus = restore;
                 self.pointer = false;
                 if let Target::App(id) = &self.focus {
@@ -4498,7 +4743,16 @@ impl State {
             Target::Key(index) => match KEYS[index] {
                 "Space" => self.text(" "),
                 "Delete" => self.delete(),
-                "Clear" => self.set_editing_text(String::new()),
+                "Clear" => match self.keyboard_field {
+                    TextField::Location => self.weather.edit(String::new()),
+                    TextField::InputName => self.input_name.clear(),
+                    TextField::GreetingName => self.input_name.clear(),
+                    TextField::GuestWifiSsid | TextField::GuestWifiPassword => {
+                        self.input_name.clear()
+                    }
+                    TextField::Market(_) => self.input_name.clear(),
+                    TextField::Apps => self.query.clear(),
+                },
                 "Done" => {
                     self.overlay = None;
                     self.panel_started = None;
@@ -4513,6 +4767,10 @@ impl State {
     }
 
     pub fn back(&mut self) -> Vec<Effect> {
+        if self.pin_prompt.is_some() {
+            self.pin_cancel();
+            return vec![];
+        }
         self.pointer = false;
         self.dirty = true;
         if self.moving.take().is_some() {
