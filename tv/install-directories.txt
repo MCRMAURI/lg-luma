@@ -1,0 +1,3 @@
+/media/cryptofs/apps/usr/palm/applications/com.mcrmauri.luma.test
+/media/developer/apps/usr/palm/applications/com.mcrmauri.luma.test
+/usr/palm/applications/com.mcrmauri.luma.test

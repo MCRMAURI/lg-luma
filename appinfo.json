@@ -1,0 +1,24 @@
+{
+  "id": "com.mcrmauri.luma.test",
+  "version": "3.17.0",
+  "vendor": "MCR",
+  "type": "native",
+  "main": "luma",
+  "title": "MCR Luma Test",
+  "icon": "app-icon.png",
+  "largeIcon": "app-icon-large.png",
+  "appDescription": "MCR Luma Test (versión de pruebas, independiente de Luma).",
+  "resolution": "1920x1080",
+  "requiredACG": [
+    "application.launcher",
+    "application.query",
+    "lunabus.query"
+  ],
+  "supportGIP": true,
+  "handlesRelaunch": true,
+  "nativeLifeCycleInterfaceVersion": 2,
+  "noSplashOnLaunch": true,
+  "iconColor": "#25272d",
+  "splashBackground": "splash.png",
+  "bgColor": "#17191c"
+}

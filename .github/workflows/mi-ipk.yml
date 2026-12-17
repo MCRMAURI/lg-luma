@@ -1,0 +1,41 @@
+name: Mi IPK de prueba
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: armv7-unknown-linux-gnueabi
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsdl2-dev pkg-config woff2 python3-fonttools
+      - run: pnpm assets
+      - run: pnpm sdk
+      - run: |
+          export WEBOS_NDK="$GITHUB_WORKSPACE/.build/toolchain/arm-webos-linux-gnueabi_sdk-buildroot"
+          pnpm build
+          node tools/package.mjs
+      - name: Verificar que el IPK solo afecta a MCR Luma Test
+        run: python3 tools/verify-test-ipk.py dist/*.ipk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcr-luma-test
+          if-no-files-found: error
+          path: dist/*.ipk
+      - name: Pruebas de Rust (informativas)
+        if: always()
+        continue-on-error: true
+        run: cargo test --locked --workspace --no-fail-fast
